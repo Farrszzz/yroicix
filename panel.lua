@@ -1105,18 +1105,42 @@ end)
 -- farm
 
 local loopAlive = true
+
+local function dungeonRoom()
+	local rooms = workspace:FindFirstChild("DungeonRooms")
+	return rooms and rooms:FindFirstChildWhichIsA("Model")
+end
+
+-- the corridor sets DungeonPlace a moment after you walk in, teleporting before that cancels the run
+local function inCorridor()
+	local corridor = workspace:FindFirstChild("VenomCorridor")
+	local _, hrp = body()
+	if not corridor or not hrp then return false end
+	return groundDistance(corridor:GetPivot().Position, hrp.Position) < 120
+end
+
 local function nearestGuardian()
 	local guardians = workspace:FindFirstChild("WildGuardians")
 	local _, hrp = body()
 	if not guardians or not hrp then return end
 
+	-- in a dungeon only the room's own guardians count, the world ones are miles away
+	local origin
+	if pl:GetAttribute("DungeonPlace") == "Room" then
+		local room = dungeonRoom()
+		if not room then return end
+		origin = room:GetPivot().Position
+	end
+
 	local best, bestDist
 	for _, model in ipairs(guardians:GetChildren()) do
 		if model:IsA("Model") and model:GetAttribute("Defeated") ~= true then
 			local pos = model:GetPivot().Position
-			local d = groundDistance(pos, hrp.Position) - (model:GetAttribute("BodyRadius") or 0)
-			if not bestDist or d < bestDist then
-				best, bestDist = model, d
+			if not origin or groundDistance(pos, origin) < 400 then
+				local d = groundDistance(pos, hrp.Position) - (model:GetAttribute("BodyRadius") or 0)
+				if not bestDist or d < bestDist then
+					best, bestDist = model, d
+				end
 			end
 		end
 	end
@@ -1154,13 +1178,15 @@ local function attack(quiet)
 	if not hrp then return false end
 
 	-- server picks the target itself, but only within PlayerAttackRange (16)
-	if dist > 8 then
-		local pos = target:GetPivot().Position
+	-- use the real distance: dungeon waves spawn above the room, a flat distance says 0
+	local pos = target:GetPivot().Position
+	if (pos - hrp.Position).Magnitude > 8 then
 		local away = (hrp.Position - pos) * Vector3.new(1, 0, 1)
-		if away.Magnitude < 0.1 then
-			away = Vector3.new(1, 0, 0)
+		if away.Magnitude < 1 then
+			hrp.CFrame = CFrame.lookAt(pos + Vector3.new(0, 5, 0), pos)
+		else
+			hrp.CFrame = CFrame.lookAt(pos + away.Unit * 7 + Vector3.new(0, 3, 0), pos)
 		end
-		hrp.CFrame = CFrame.lookAt(pos + away.Unit * 7 + Vector3.new(0, 3, 0), pos)
 	end
 
 	local ok, res = pcall(function()
@@ -1196,11 +1222,6 @@ end
 
 -- dungeon: the LoopGate at the room's end is a touch trigger, each touch adds one DungeonGateReady
 
-local function dungeonRoom()
-	local rooms = workspace:FindFirstChild("DungeonRooms")
-	return rooms and rooms:FindFirstChildWhichIsA("Model")
-end
-
 local function dungeonGuards(room)
 	local guardians = workspace:FindFirstChild("WildGuardians")
 	local origin = room and room:GetPivot().Position
@@ -1218,17 +1239,43 @@ local function dungeonGuards(room)
 	return n, false
 end
 
+-- the next wave spawns a moment after a kill, so the gate is only touched once
+-- the room has stayed empty and nothing is left to spawn
+local stageLevel, stageSeen, stageClearAt, stageIdleAt
+
 local function stageStep()
-	if pl:GetAttribute("DungeonPlace") ~= "Room" then return false end
+	if pl:GetAttribute("DungeonPlace") ~= "Room" then
+		stageLevel, stageSeen = nil, false
+		return false
+	end
 	local room = dungeonRoom()
 	local gate = room and room:FindFirstChild("LoopGate", true)
 	local _, hrp = body()
 	if not gate or not hrp then return false end
 
 	local guards, away = dungeonGuards(room)
-	if away or guards > 0 then return false end
+	if away then return false end
 
 	local level = pl:GetAttribute("DungeonLevel")
+	local now = os.clock()
+	if level ~= stageLevel then
+		stageLevel, stageSeen, stageClearAt, stageIdleAt = level, false, nil, now
+	end
+
+	if guards > 0 then
+		stageSeen, stageClearAt, stageIdleAt = true, nil, nil
+	else
+		stageIdleAt = stageIdleAt or now
+		local left = pl:GetAttribute("DungeonLeft")
+		if stageSeen and (left == nil or left == 0) then
+			stageClearAt = stageClearAt or now
+		elseif not stageSeen and now - stageIdleAt > 7 then
+			-- an empty room never sends a wave, do not sit on it forever
+			stageClearAt = stageClearAt or now
+		end
+	end
+
+	if not stageClearAt or now - stageClearAt < 1.2 then return false end
 	status.Text = "stage: gate " .. tostring(level)
 	for _ = 1, math.clamp(pl:GetAttribute("DungeonGateNeeded") or 1, 1, 4) do
 		local h = select(2, body())
@@ -1259,8 +1306,10 @@ task.spawn(function()
 		if not unloading and not flying and not arenaFighting then
 			local now = os.clock()
 			local eggged = false
+			-- moving the character during a dungeon load aborts the run
+			local loading = pl:GetAttribute("DungeonPlace") == "Corridor" or inCorridor()
 
-			if eggBtn:GetAttribute("On") and now - lastEgg >= EGG_GAP then
+			if eggBtn:GetAttribute("On") and not loading and now - lastEgg >= EGG_GAP then
 				local egg = nearestReadyEgg()
 				if egg then
 					claiming = true
@@ -1270,11 +1319,11 @@ task.spawn(function()
 				end
 			end
 
-			if not eggged and stageBtn:GetAttribute("On") and now - lastStage >= STAGE_GAP then
+			if not eggged and not loading and stageBtn:GetAttribute("On") and now - lastStage >= STAGE_GAP then
 				if stageStep() then lastStage = os.clock() end
 			end
 
-			if not eggged and hitBtn:GetAttribute("On") and now - lastHit >= HIT_GAP then
+			if not eggged and not loading and hitBtn:GetAttribute("On") and now - lastHit >= HIT_GAP then
 				lastHit = now
 				if not attack(true) then lastHit = now - (HIT_GAP - HIT_RETRY) end
 			end
