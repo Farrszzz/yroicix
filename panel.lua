@@ -837,7 +837,18 @@ end
 
 showPage("automation")
 
-local ISLANDS = {
+-- island markers move between worlds, key off the world number the server sets
+local WORLD_ISLANDS = {
+	[2] = {
+		{ name = "Sanctuary Hub", pos = Vector3.new(-10, 84, 222) },
+		{ name = "Venom Island", pos = Vector3.new(0, 30, 0) },
+		{ name = "Darkness Island", pos = Vector3.new(2100, 30, 0) },
+		{ name = "Nightmare Island", pos = Vector3.new(-2100, 30, 0) },
+	},
+}
+local WORLD = workspace:GetAttribute("DuniaKe") or 1
+local WORLD_HOME = { [2] = Vector3.new(-10, 84, 222) }
+local ISLANDS = WORLD_ISLANDS[WORLD] or {
 	{ name = "Sanctuary Hub", pos = Vector3.new(0, 75, 0) },
 	{ name = "Whispering Forest", pos = Vector3.new(330, 75, 0) },
 	{ name = "Sunscorch Dunes", pos = Vector3.new(2498, 120, 14) },
@@ -847,6 +858,25 @@ local ISLANDS = {
 	{ name = "Sky Island", pos = Vector3.new(-1680, 510, -5718) },
 	{ name = "Prehistoric Island", pos = Vector3.new(-2896, 150, -1904) },
 }
+
+-- island meshes stream in late, so drop from the marker and settle onto whatever is below
+local function dropOn(cframe)
+	local _, hrp = body()
+	if not hrp then return end
+	hrp.CFrame = cframe
+	for _ = 1, 8 do
+		task.wait(0.4)
+		if not hrp.Parent then return end
+		local params = RaycastParams.new()
+		local char = pl.Character
+		if char then params.FilterDescendantsInstances = { char } end
+		local hit = workspace:Raycast(hrp.Position, Vector3.new(0, -900, 0), params)
+		if hit then
+			hrp.CFrame = CFrame.new(hit.Position + Vector3.new(0, 6, 0))
+			return
+		end
+	end
+end
 
 local options = {}
 local selectedIsland = ISLANDS[1]
@@ -883,9 +913,8 @@ for i, island in ipairs(ISLANDS) do
 		islandList.Visible = false
 		chevron.Text = "▾"
 		highlightIsland()
-		local _, hrp = body()
-		if hrp then
-			hrp.CFrame = CFrame.new(island.pos + Vector3.new(0, 8, 0))
+		if body() then
+			dropOn(CFrame.new(island.pos + Vector3.new(0, 8, 0)))
 			status.Text = "Teleported to " .. island.name
 		end
 	end)
@@ -1229,13 +1258,21 @@ task.spawn(function()
 				if back then
 					unloading = true
 					status.Text = "unload: going home"
-					-- own plot spawn (inside the safe zone), Sanctuary centre if it is missing
+					-- own plot spawn (world 1) or the Sanctuary safe zone, both store cargo
 					local spawns = workspace:FindFirstChild("PlotSpawns")
 					local own = spawns and spawns:FindFirstChild("PlotSpawn_" .. pl.UserId)
+					local safe = workspace:FindFirstChild("SafeZones")
+					local sanctuary = safe and safe:FindFirstChild("Sanctuary_Spawn")
+					local main = workspace:FindFirstChild("MainSpawn")
 					if own and own:IsA("BasePart") then
 						hrp.CFrame = CFrame.new(own.Position + Vector3.new(0, 5, 0))
+					elseif sanctuary and sanctuary:IsA("BasePart") then
+						hrp.CFrame = CFrame.new(sanctuary.Position + Vector3.new(0, 6, 0))
+					elseif main and main:IsA("BasePart") then
+						-- the safe zone unloads with the base, MainSpawn sits inside it
+						hrp.CFrame = CFrame.new(main.Position + Vector3.new(0, 6, 0))
 					else
-						hrp.CFrame = CFrame.new(0, 83, 0)
+						hrp.CFrame = CFrame.new(WORLD_HOME[WORLD] or Vector3.new(0, 83, 0))
 					end
 					local stored = false
 					for _ = 1, 10 do
@@ -1452,6 +1489,7 @@ local function bossEmbed(info)
 		("Island: **%s**"):format(tostring(info.Biome or "?")),
 		("HP: %s / %s"):format(tostring(hp or "?"), tostring(maxHp or "?")),
 		("ATK: %s"):format(tostring(atk or "?")),
+		("ID: `%s`"):format(id),
 	}
 	return {
 		username = "YX Panel",
@@ -1459,7 +1497,7 @@ local function bossEmbed(info)
 			title = ("Boss spawned: %s"):format(tostring(info.Name or id)),
 			description = table.concat(lines, "\n"),
 			color = 16747556,
-			footer = { text = ("%s | %d players"):format(game.JobId, #Players:GetPlayers()) },
+			footer = { text = ("W%s | %s | %d players"):format(tostring(workspace:GetAttribute("DuniaKe") or 1), game.JobId, #Players:GetPlayers()) },
 			timestamp = DateTime.now():ToIsoDate(),
 		} },
 	}
