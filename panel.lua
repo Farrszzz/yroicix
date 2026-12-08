@@ -8,7 +8,6 @@ local RS = game:GetService("ReplicatedStorage")
 
 local pl = Players.LocalPlayer
 local SPEED = 65
-local ATTACK_GAP = 0.85 -- PetMountConfig.Combat.AttackCooldownSeconds is 0.8
 
 local function body()
 	local char = pl.Character
@@ -17,17 +16,19 @@ local function body()
 end
 
 -- anti idle: roblox drops the session after 20 minutes with no input
+local VirtualUser = game:GetService("VirtualUser")
 local antiAfk = true
-do
-	local VirtualUser = game:GetService("VirtualUser")
-	pl.Idled:Connect(function()
-		if not antiAfk then return end
-		pcall(function()
-			VirtualUser:CaptureController()
-			VirtualUser:ClickButton2(Vector2.new())
-		end)
+
+local function keepAlive()
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
 	end)
 end
+
+pl.Idled:Connect(function()
+	if antiAfk then keepAlive() end
+end)
 
 local request = RS:WaitForChild("MountSystem"):WaitForChild("Remotes"):WaitForChild("PetRequest", 30)
 
@@ -736,6 +737,8 @@ local eggBtn, eggStroke = newButton(secFarming, 1, "Auto egg")
 local unloadBtn, unloadStroke = newButton(secFarming, 2, "Auto unload")
 local secProgression = newSection(pages.automation, 3, "Progression")
 local rebirthBtn, rebirthStroke = newButton(secProgression, 1, "Auto rebirth")
+local secArena = newSection(pages.automation, 4, "Arena")
+local arenaBtn, arenaStroke = newButton(secArena, 1, "Auto arena")
 
 pages.movement = newPage()
 local secFlight = newSection(pages.movement, 1, "Flight")
@@ -743,6 +746,8 @@ local flyBtn, flyStroke = newButton(secFlight, 1, "Fly")
 local secSpeed = newSection(pages.movement, 2, "Speed")
 local speedBtn, speedStroke = newButton(secSpeed, 1, "Speed")
 local speedRow, speedTrack, speedFill, speedKnob, speedValue, speedHit = newSliderRow(secSpeed, 2)
+local secAnim = newSection(pages.movement, 3, "Animation")
+local animBtn, animStroke = newButton(secAnim, 1, "Anti animation")
 
 pages.charms = newPage()
 local secCharm = newSection(pages.charms, 1, "Charm roller")
@@ -1056,15 +1061,15 @@ local function nearestReadyEgg()
 	return best, bestDist
 end
 
-local function attack()
+local function attack(quiet)
 	local target, dist = nearestGuardian()
 	if not target then
-		status.Text = "hit: no animal"
-		return
+		if not quiet then status.Text = "hit: no animal" end
+		return false
 	end
 
 	local _, hrp = body()
-	if not hrp then return end
+	if not hrp then return false end
 
 	-- server picks the target itself, but only within PlayerAttackRange (16)
 	if dist > 8 then
@@ -1076,51 +1081,94 @@ local function attack()
 		hrp.CFrame = CFrame.lookAt(pos + away.Unit * 7 + Vector3.new(0, 3, 0), pos)
 	end
 
-	local ok, result = pcall(function()
+	local ok, res = pcall(function()
 		return request:InvokeServer("Attack")
 	end)
-	status.Text = ok and ("hit: " .. target.Name) or "hit: request failed"
+	local landed = ok and type(res) == "table" and res.Success == true
+	if not quiet then
+		status.Text = ok and ("hit: " .. target.Name) or "hit: request failed"
+	end
+	return landed
 end
 
-local function claimEgg()
-	local egg = nearestReadyEgg()
-	if not egg then
-		status.Text = "egg: none ready"
-		return
-	end
+local function claimEgg(egg)
+	egg = egg or nearestReadyEgg()
+	if not egg then return false end
 
 	local _, hrp = body()
-	if not hrp then return end
+	if not hrp then return false end
 
 	hrp.CFrame = CFrame.new(egg.Position + Vector3.new(0, 3, 6))
 	task.wait(0.35)
-	if not hrp.Parent or not egg.Parent then return end
+	if not hrp.Parent or not egg.Parent then return true end
 
 	local prompt = egg:FindFirstChild("ClaimPrompt")
-	if not prompt or not prompt.Enabled then return end
+	if not prompt or not prompt.Enabled then return true end
 
 	prompt:InputHoldBegin()
 	task.wait(math.max(prompt.HoldDuration, 0.05) + 0.15)
 	prompt:InputHoldEnd()
 	status.Text = "egg: " .. egg.Name
+	return true
 end
+
+-- one worker for everything that moves the character, so egg and hit do not pull against each other
+local unloading = false
+local claiming = false
+local arenaFighting = false
+local HIT_GAP, HIT_RETRY, EGG_GAP = 0.8, 0.25, 0.4
+local lastHit, lastEgg = 0, 0
 
 task.spawn(function()
 	while loopAlive do
-		if hitBtn:GetAttribute("On") then attack() end
-		if eggBtn:GetAttribute("On") then claimEgg() end
-		if speedBtn:GetAttribute("On") then applySpeed() end
-		task.wait(ATTACK_GAP)
+		if not unloading and not flying and not arenaFighting then
+			local now = os.clock()
+			local eggged = false
+
+			if eggBtn:GetAttribute("On") and now - lastEgg >= EGG_GAP then
+				local egg = nearestReadyEgg()
+				if egg then
+					claiming = true
+					eggged = claimEgg(egg)
+					claiming = false
+					lastEgg = os.clock()
+				end
+			end
+
+			if not eggged and hitBtn:GetAttribute("On") and now - lastHit >= HIT_GAP then
+				lastHit = now
+				if not attack(true) then lastHit = now - (HIT_GAP - HIT_RETRY) end
+			end
+
+			if speedBtn:GetAttribute("On") then applySpeed() end
+		end
+		task.wait(0.1)
 	end
 end)
 
 -- auto unload: standing in the Sanctuary/Base makes the game store cargo eggs in the bag
 
-local unloading = false
+-- a visible small step every 5 minutes, so the game's own idle check sees activity too
+task.spawn(function()
+	while loopAlive do
+		task.wait(300)
+		if antiAfk and loopAlive and not unloading and not flying then
+			local _, hrp = body()
+			if hrp then
+				keepAlive()
+				local base = hrp.CFrame
+				hrp.CFrame = base + Vector3.new(0.6, 0, 0)
+				task.wait(0.25)
+				if hrp.Parent then hrp.CFrame = base end
+				status.Text = "anti afk: nudged"
+			end
+		end
+	end
+end)
 
 task.spawn(function()
 	while loopAlive do
-		if unloadBtn:GetAttribute("On") and not unloading and not flying then
+		if unloadBtn:GetAttribute("On") and not unloading and not claiming and not flying then
 			local ok, res = pcall(function() return request:InvokeServer("GetCargo") end)
 			local cargo = ok and type(res) == "table" and res.Success and res.Result or nil
 			if type(cargo) == "table" and (cargo.Immobile or (cargo.Percent or 0) >= 90) then
@@ -1170,6 +1218,93 @@ unloadBtn.Activated:Connect(function()
 	status.Text = on and "unload: watching cargo" or "unload: off"
 end)
 
+-- auto arena: the server runs the battle, we only queue it and wait for the result
+local function arenaPreview()
+	local ok, res = pcall(function() return request:InvokeServer("ArenaPreview") end)
+	local r = ok and type(res) == "table" and res
+	if r and r.Success and type(r.Result) == "table" and r.Result.Opponent then
+		return r.Result
+	end
+	return nil
+end
+
+-- server rejects the start with "Pick at least 1 pet" when no team is saved
+local function arenaTeam()
+	local ok, res = pcall(function() return request:InvokeServer("GetPetPen") end)
+	local pets = ok and type(res) == "table" and res.Success and res.Result and res.Result.Pets
+	if type(pets) ~= "table" then return end
+	table.sort(pets, function(a, b) return (a.BattlePower or 0) > (b.BattlePower or 0) end)
+	local ids = {}
+	for i = 1, math.min(3, #pets) do ids[i] = pets[i].PetId end
+	if #ids == 0 then return end
+	pcall(function() return request:InvokeServer("ArenaSetTeam", { PetIds = ids }) end)
+end
+
+local function arenaFight()
+	local match = arenaPreview()
+	if not match then return end
+
+	arenaFighting = true
+	local before = match.Me and match.Me.Trophies or 0
+	status.Text = "arena: vs " .. (match.Opponent.Name or "?")
+
+	local started = false
+	for _ = 1, 12 do
+		if not loopAlive or not arenaBtn:GetAttribute("On") then break end
+		local ok, res = pcall(function() return request:InvokeServer("ArenaStart") end)
+		local r = ok and type(res) == "table" and res
+		if r and r.Success then
+			started = true
+			break
+		end
+		if r and r.Error and tostring(r.Error.Message):lower():find("pick") then arenaTeam() end
+		task.wait(1.5)
+	end
+	if not started then
+		arenaFighting = false
+		status.Text = "arena: start failed"
+		return
+	end
+
+	task.wait(4)
+
+	local endsAt = os.clock() + 150
+	while loopAlive and os.clock() < endsAt do
+		if arenaPreview() then break end
+		task.wait(3)
+	end
+	arenaFighting = false
+	if not loopAlive then return end
+
+	local after = arenaPreview()
+	if after and after.Me then
+		local delta = (after.Me.Trophies or 0) - before
+		if delta > 0 then
+			status.Text = "arena: win +" .. delta
+		elseif delta < 0 then
+			status.Text = "arena: loss " .. delta
+		else
+			status.Text = "arena: done"
+		end
+	end
+end
+
+task.spawn(function()
+	while loopAlive do
+		if arenaBtn:GetAttribute("On") and not unloading and not flying then
+			arenaFight()
+		end
+		task.wait(1)
+	end
+end)
+
+arenaBtn.Activated:Connect(function()
+	local on = not arenaBtn:GetAttribute("On")
+	arenaBtn:SetAttribute("On", on)
+	setActive(arenaBtn, arenaStroke, on)
+	status.Text = on and "arena: on" or "arena: off"
+end)
+
 antiBtn:SetAttribute("On", true)
 setActive(antiBtn, antiStroke, true)
 antiAfk = true
@@ -1186,13 +1321,57 @@ hitBtn.Activated:Connect(function()
 	local on = not hitBtn:GetAttribute("On")
 	hitBtn:SetAttribute("On", on)
 	setActive(hitBtn, hitStroke, on)
+	lastHit = 0
 	status.Text = on and "hit: on" or "hit: off"
+end)
+
+-- anti animation: stops every playing track and keeps the default animate script off
+local antiAnim = false
+local animTick = 0
+
+local function stopAnims()
+	local char = pl.Character
+	if not char then return end
+	local animate = char:FindFirstChild("Animate")
+	if animate and animate:IsA("BaseScript") then animate.Disabled = true end
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("Animator") then
+			for _, track in ipairs(d:GetPlayingAnimationTracks()) do
+				pcall(function() track:Stop(0) end)
+			end
+		end
+	end
+end
+
+RunService.Heartbeat:Connect(function(dt)
+	if not antiAnim then return end
+	animTick += dt
+	if animTick < 0.1 then return end
+	animTick = 0
+	stopAnims()
+end)
+
+animBtn.Activated:Connect(function()
+	local on = not animBtn:GetAttribute("On")
+	animBtn:SetAttribute("On", on)
+	setActive(animBtn, animStroke, on)
+	antiAnim = on
+	if on then
+		stopAnims()
+		status.Text = "animation: off"
+	else
+		local char = pl.Character
+		local animate = char and char:FindFirstChild("Animate")
+		if animate and animate:IsA("BaseScript") then animate.Disabled = false end
+		status.Text = "animation: on"
+	end
 end)
 
 eggBtn.Activated:Connect(function()
 	local on = not eggBtn:GetAttribute("On")
 	eggBtn:SetAttribute("On", on)
 	setActive(eggBtn, eggStroke, on)
+	lastEgg = 0
 	status.Text = on and "egg: on" or "egg: off"
 end)
 
@@ -1428,6 +1607,10 @@ end)
 
 local function teardown()
 	loopAlive = false
+	antiAnim = false
+	local char = pl.Character
+	local animate = char and char:FindFirstChild("Animate")
+	if animate and animate:IsA("BaseScript") then animate.Disabled = false end
 	if dragConn then dragConn:Disconnect() dragConn = nil end
 	if viewportConn then viewportConn:Disconnect() viewportConn = nil end
 	flyOff()
