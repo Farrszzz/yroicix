@@ -5,6 +5,7 @@ local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local RS = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
 
 local pl = Players.LocalPlayer
 local SPEED = 65
@@ -378,6 +379,41 @@ local function newButton(parent, order, text)
 	switches[row] = { track = track, knob = knob }
 
 	return row, stroke
+end
+
+local function newFieldRow(parent, order, text)
+	local row, stroke, label = newRow(parent, order, text, 62)
+
+	label.Size = UDim2.new(1, -8, 0, 18)
+	label.Position = UDim2.fromOffset(4, 6)
+	label.TextSize = 12
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, -8, 0, 28)
+	box.Position = UDim2.fromOffset(4, 27)
+	box.BackgroundColor3 = C.section
+	box.BackgroundTransparency = 0.25
+	box.BorderSizePixel = 0
+	box.Text = ""
+	box.PlaceholderText = "https://discord.com/api/webhooks/..."
+	box.PlaceholderColor3 = C.text2
+	box.TextColor3 = C.text
+	box.Font = Enum.Font.GothamMedium
+	box.TextSize = 12
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.ClearTextOnFocus = false
+	box.Parent = row
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = box
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 8)
+	pad.PaddingRight = UDim.new(0, 8)
+	pad.Parent = box
+
+	return row, stroke, box
 end
 
 local function newSection(page, order, text)
@@ -764,6 +800,22 @@ local islandList = newDropdownList(secTravel, 2)
 pages.system = newPage()
 local secSession = newSection(pages.system, 1, "Session")
 local antiBtn, antiStroke = newButton(secSession, 1, "Anti AFK")
+local secDiscord = newSection(pages.system, 2, "Discord")
+local notifyBtn, notifyStroke = newButton(secDiscord, 1, "Boss notify")
+local hookRow, hookStroke, hookBox = newFieldRow(secDiscord, 2, "Webhook URL")
+local testRow, _, testLabel = newRow(secDiscord, 3, "Test webhook", 34)
+testLabel.Size = UDim2.new(1, -60, 1, 0)
+testLabel.TextSize = 13
+local testMark = Instance.new("TextLabel")
+testMark.Size = UDim2.new(0, 56, 1, 0)
+testMark.Position = UDim2.new(1, -60, 0, 0)
+testMark.BackgroundTransparency = 1
+testMark.Text = "send ›"
+testMark.TextColor3 = C.text2
+testMark.Font = Enum.Font.GothamMedium
+testMark.TextSize = 12
+testMark.TextXAlignment = Enum.TextXAlignment.Right
+testMark.Parent = testRow
 
 showPage = function(id)
 	activeCat = id
@@ -1317,6 +1369,122 @@ antiBtn.Activated:Connect(function()
 	status.Text = on and "anti afk: on" or "anti afk: off"
 end)
 
+-- boss notify: the game fires Remotes.BossEvent with {Kind, BossId, Name, Biome, Late}
+local DEFAULT_HOOK = "https://discord.com/api/webhooks/1579854617427050629/zPNZXSCuqohic_9v1xYBh-bj5fP8OCyXiSFaMLXSRqSwkJvLIopNGSRlzP3fBDMsb4Bt"
+local HOOK_FILE = "yx-boss-webhook.txt"
+
+local function trimUrl(text)
+	return (tostring(text or ""):gsub("%s+", ""))
+end
+
+local webhookUrl = ""
+pcall(function()
+	if isfile(HOOK_FILE) then webhookUrl = trimUrl(readfile(HOOK_FILE)) end
+end)
+if webhookUrl == "" then webhookUrl = DEFAULT_HOOK end
+hookBox.Text = webhookUrl
+
+-- http_request, not request: the local `request` below is the game's PetRequest remote
+local function postHook(url, payload)
+	return pcall(function()
+		local res = http_request({
+			Url = url,
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = HttpService:JSONEncode(payload),
+		})
+		local code = type(res) == "table" and (res.StatusCode or res.statusCode) or nil
+		return res, not code or code < 400
+	end)
+end
+
+hookBox.FocusLost:Connect(function()
+	webhookUrl = trimUrl(hookBox.Text)
+	hookBox.Text = webhookUrl
+	pcall(writefile, HOOK_FILE, webhookUrl)
+	status.Text = webhookUrl ~= "" and "webhook: saved" or "webhook: empty"
+end)
+
+testRow.Activated:Connect(function()
+	if webhookUrl == "" then
+		status.Text = "webhook: paste url first"
+		hookBox:CaptureFocus()
+		return
+	end
+	status.Text = "webhook: sending test"
+	task.spawn(function()
+		local ok, _, good = postHook(webhookUrl, {
+			username = "YX Panel",
+			embeds = { {
+				title = "Test notification",
+				description = ("Server %s"):format(game.JobId),
+				color = 16747556,
+				timestamp = DateTime.now():ToIsoDate(),
+			} },
+		})
+		status.Text = ok and good and "webhook: test sent" or "webhook: test failed"
+	end)
+end)
+
+-- on by default: the panel only has to be loaded, not opened
+notifyBtn:SetAttribute("On", true)
+setActive(notifyBtn, notifyStroke, true)
+
+notifyBtn.Activated:Connect(function()
+	local on = not notifyBtn:GetAttribute("On")
+	notifyBtn:SetAttribute("On", on)
+	setActive(notifyBtn, notifyStroke, on)
+	if on and webhookUrl == "" then
+		status.Text = "webhook: paste url first"
+		hookBox:CaptureFocus()
+	else
+		status.Text = on and "boss notify: on" or "boss notify: off"
+	end
+end)
+
+local bossSeen = {}
+local bossConn
+
+local function bossEmbed(info)
+	local id = tostring(info.BossId or info.Name or "?")
+	local hp, maxHp, atk = workspace:GetAttribute("BossHp_" .. id), workspace:GetAttribute("BossMaxHp_" .. id), workspace:GetAttribute("BossAtk_" .. id)
+	local lines = {
+		("Island: **%s**"):format(tostring(info.Biome or "?")),
+		("HP: %s / %s"):format(tostring(hp or "?"), tostring(maxHp or "?")),
+		("ATK: %s"):format(tostring(atk or "?")),
+	}
+	return {
+		username = "YX Panel",
+		embeds = { {
+			title = ("Boss spawned: %s"):format(tostring(info.Name or id)),
+			description = table.concat(lines, "\n"),
+			color = 16747556,
+			footer = { text = ("%s | %d players"):format(game.JobId, #Players:GetPlayers()) },
+			timestamp = DateTime.now():ToIsoDate(),
+		} },
+	}
+end
+
+task.spawn(function()
+	local remotes = RS:WaitForChild("Remotes", 30)
+	local remote = remotes and remotes:WaitForChild("BossEvent", 30)
+	if not remote then return end
+	bossConn = remote.OnClientEvent:Connect(function(info)
+		if not notifyBtn:GetAttribute("On") or type(info) ~= "table" then return end
+		-- Late = spawned before this client joined, the join banner already covers it
+		if info.Kind ~= "Spawned" or info.Late then return end
+		local id = tostring(info.BossId or info.Name)
+		local now = os.clock()
+		if bossSeen[id] and now - bossSeen[id] < 20 then return end
+		bossSeen[id] = now
+		status.Text = "boss notify: " .. tostring(info.Name or id)
+		task.spawn(function()
+			local ok, _, good = postHook(webhookUrl, bossEmbed(info))
+			if not (ok and good) then status.Text = "webhook: send failed" end
+		end)
+	end)
+end)
+
 hitBtn.Activated:Connect(function()
 	local on = not hitBtn:GetAttribute("On")
 	hitBtn:SetAttribute("On", on)
@@ -1611,6 +1779,7 @@ local function teardown()
 	local char = pl.Character
 	local animate = char and char:FindFirstChild("Animate")
 	if animate and animate:IsA("BaseScript") then animate.Disabled = false end
+	if bossConn then bossConn:Disconnect() bossConn = nil end
 	if dragConn then dragConn:Disconnect() dragConn = nil end
 	if viewportConn then viewportConn:Disconnect() viewportConn = nil end
 	flyOff()
