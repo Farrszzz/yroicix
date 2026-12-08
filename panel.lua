@@ -768,6 +768,7 @@ end
 pages.automation = newPage()
 local secCombat = newSection(pages.automation, 1, "Combat")
 local hitBtn, hitStroke = newButton(secCombat, 1, "Auto hit")
+local stageBtn, stageStroke = newButton(secCombat, 2, "Auto stage")
 local secFarming = newSection(pages.automation, 2, "Farming")
 local eggBtn, eggStroke = newButton(secFarming, 1, "Auto egg")
 local unloadBtn, unloadStroke = newButton(secFarming, 2, "Auto unload")
@@ -1193,12 +1194,65 @@ local function claimEgg(egg)
 	return true
 end
 
+-- dungeon: the LoopGate at the room's end is a touch trigger, each touch adds one DungeonGateReady
+
+local function dungeonRoom()
+	local rooms = workspace:FindFirstChild("DungeonRooms")
+	return rooms and rooms:FindFirstChildWhichIsA("Model")
+end
+
+local function dungeonGuards(room)
+	local guardians = workspace:FindFirstChild("WildGuardians")
+	local origin = room and room:GetPivot().Position
+	local _, hrp = body()
+	if not guardians or not origin or not hrp then return 0, true end
+	if groundDistance(origin, hrp.Position) > 900 then return 0, true end
+
+	local n = 0
+	for _, model in ipairs(guardians:GetChildren()) do
+		if model:IsA("Model") and model:GetAttribute("Defeated") ~= true
+			and groundDistance(model:GetPivot().Position, origin) < 400 then
+			n = n + 1
+		end
+	end
+	return n, false
+end
+
+local function stageStep()
+	if pl:GetAttribute("DungeonPlace") ~= "Room" then return false end
+	local room = dungeonRoom()
+	local gate = room and room:FindFirstChild("LoopGate", true)
+	local _, hrp = body()
+	if not gate or not hrp then return false end
+
+	local guards, away = dungeonGuards(room)
+	if away or guards > 0 then return false end
+
+	local level = pl:GetAttribute("DungeonLevel")
+	status.Text = "stage: gate " .. tostring(level)
+	for _ = 1, math.clamp(pl:GetAttribute("DungeonGateNeeded") or 1, 1, 4) do
+		local h = select(2, body())
+		if not h then break end
+		h.CFrame = CFrame.new(gate.Position + Vector3.new(0, 6, 0))
+		task.wait(0.5)
+		if pl:GetAttribute("DungeonLevel") ~= level then
+			status.Text = "stage: " .. tostring(pl:GetAttribute("DungeonLevel"))
+			return true
+		end
+		h = select(2, body())
+		if not h then break end
+		h.CFrame = CFrame.new(gate.Position + Vector3.new(0, 6, -6))
+		task.wait(0.35)
+	end
+	return true
+end
+
 -- one worker for everything that moves the character, so egg and hit do not pull against each other
 local unloading = false
 local claiming = false
 local arenaFighting = false
-local HIT_GAP, HIT_RETRY, EGG_GAP = 0.8, 0.25, 0.4
-local lastHit, lastEgg = 0, 0
+local HIT_GAP, HIT_RETRY, EGG_GAP, STAGE_GAP = 0.8, 0.25, 0.4, 0.6
+local lastHit, lastEgg, lastStage = 0, 0, 0
 
 task.spawn(function()
 	while loopAlive do
@@ -1214,6 +1268,10 @@ task.spawn(function()
 					claiming = false
 					lastEgg = os.clock()
 				end
+			end
+
+			if not eggged and stageBtn:GetAttribute("On") and now - lastStage >= STAGE_GAP then
+				if stageStep() then lastStage = os.clock() end
 			end
 
 			if not eggged and hitBtn:GetAttribute("On") and now - lastHit >= HIT_GAP then
@@ -1529,6 +1587,14 @@ hitBtn.Activated:Connect(function()
 	setActive(hitBtn, hitStroke, on)
 	lastHit = 0
 	status.Text = on and "hit: on" or "hit: off"
+end)
+
+stageBtn.Activated:Connect(function()
+	local on = not stageBtn:GetAttribute("On")
+	stageBtn:SetAttribute("On", on)
+	setActive(stageBtn, stageStroke, on)
+	lastStage = 0
+	status.Text = on and "stage: on" or "stage: off"
 end)
 
 -- anti animation: stops every playing track and keeps the default animate script off
